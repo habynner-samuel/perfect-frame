@@ -24,7 +24,12 @@ export function groupPeople(frames: FrameResult[]): Person[] {
   if (!all.length) return [];
   const frameW = frames[0]?.width ?? 1, frameH = frames[0]?.height ?? 1;
 
-  const sharpLimit = Math.max(8, 0.3 * median(all.map((f) => f.sharpness)));
+  const sharpnesses = all.map((f) => f.sharpness);
+  let sharpLimit = Math.max(8, 0.3 * median(sharpnesses));
+  // Em previas comprimidas, todos os rostos podem ficar abaixo do piso 8.
+  // Nesse caso ainda ha deteccoes reais: use a nitidez relativa do proprio
+  // video em vez de descartar todas as pessoas.
+  if (!all.some((f) => f.sharpness >= sharpLimit)) sharpLimit = median(sharpnesses);
   const sharp = all.filter((f) => f.sharpness >= sharpLimit).sort((a, b) => b.area - a.area);
   const blurry = all.filter((f) => f.sharpness < sharpLimit);
 
@@ -112,8 +117,11 @@ export function groupPeople(frames: FrameResult[]): Person[] {
   //    (mao com microfone, encosto de cadeira) ou alguem passando
   const total = frames.length || 1;
   const minMoments = Math.max(3, Math.round(total * 0.02));
-  const people: Person[] = groups
-    .filter((g) => new Set(g.faces.map((f) => f.t)).size >= minMoments)
+  const momentsOf = (g: Group) => new Set(g.faces.map((f) => f.t)).size;
+  const regular = groups.filter((g) => momentsOf(g) >= minMoments);
+  const relaxed = Math.max(3, Math.min(10, Math.ceil(total * 0.005)));
+  const eligible = regular.length ? regular : groups.filter((g) => momentsOf(g) >= relaxed);
+  const people: Person[] = eligible
     .map((g, i) => {
       // um rosto por momento: se a mesma pessoa aparece 2x no frame, fica o maior
       const byT = new Map<number, FaceRecord>();

@@ -6,7 +6,7 @@
 import { FaceLandmarker, FilesetResolver, PoseLandmarker, type FaceLandmarkerResult } from "@mediapipe/tasks-vision";
 import type * as OrtTypes from "onnxruntime-web";
 import { ARCFACE_TEMPLATE, similarityTransform, normalize, clamp01, type Pt } from "../lib/geometry";
-import type { Box, Expression, FaceRecord, FrameResult, Posture, WorkerRequest, WorkerResponse, EngineInfo } from "../lib/types";
+import type { Box, EnginePrefs, Expression, FaceRecord, FrameResult, Posture, WorkerRequest, WorkerResponse, EngineInfo } from "../lib/types";
 
 declare const self: DedicatedWorkerGlobalScope;
 declare const ort: typeof OrtTypes;
@@ -81,7 +81,7 @@ async function probeThreads(): Promise<number> {
   });
 }
 
-async function init(id: number): Promise<EngineInfo> {
+async function init(id: number, prefs?: EnginePrefs): Promise<EngineInfo> {
   if (info) return info;
 
   post({ id, type: "progress", message: "Baixando modelos (só na primeira vez)" });
@@ -118,7 +118,16 @@ async function init(id: number): Promise<EngineInfo> {
   };
   let lmDelegate: "GPU" | "CPU" = "CPU";
   let gpuMs = Infinity;
-  try {
+  // ja medido antes neste computador: cria direto o mais rapido, sem testar
+  if (prefs) {
+    try {
+      landmarker = await withTimeout(make(prefs.landmarker), 20000);
+      lmDelegate = prefs.landmarker;
+    } catch {
+      landmarker = null;
+    }
+  }
+  if (!landmarker) try {
     const gpu = await withTimeout(make("GPU"), 20000);
     gpuMs = timeIt(gpu);
     landmarker = gpu;
@@ -126,7 +135,7 @@ async function init(id: number): Promise<EngineInfo> {
   } catch {
     landmarker = null;
   }
-  try {
+  if (!prefs || lmDelegate !== prefs.landmarker) try {
     const cpu = await make("CPU");
     const cpuMs = timeIt(cpu);
     if (cpuMs < gpuMs) {
@@ -143,13 +152,13 @@ async function init(id: number): Promise<EngineInfo> {
   post({ id, type: "progress", message: "Preparando o reconhecimento de pessoas" });
   (self as unknown as { importScripts(u: string): void }).importScripts("/vendor/ort/ort.all.min.js");
   ort.env.wasm.wasmPaths = "/vendor/ort/";
-  ort.env.wasm.numThreads = await probeThreads();
+  ort.env.wasm.numThreads = prefs?.threads ?? (await probeThreads());
   ort.env.logLevel = "error";
 
   // WASM primeiro (sempre funciona); depois tenta os aceleradores de GPU.
-  const providers: string[] = ["wasm"];
-  if ("gpu" in navigator) providers.push("webgpu");
-  providers.push("webgl");
+  const providers: string[] = prefs ? [prefs.ep] : ["wasm"];
+  if (!prefs && "gpu" in navigator) providers.push("webgpu");
+  if (!prefs) providers.push("webgl");
   // Testa cada acelerador e fica com o mais rapido neste computador.
   let used = "wasm";
   let bestMs = Infinity;
@@ -182,10 +191,22 @@ async function init(id: number): Promise<EngineInfo> {
       if (s && s !== sface) await s.release().catch(() => {});
     }
   }
+  // a preferencia salva falhou: volta a medir tudo
+  if (!sface && prefs) {
+    info = null;
+    landmarker?.close();
+    landmarker = null;
+    return init(id);
+  }
   if (!sface) throw new Error("Não foi possível iniciar o reconhecimento de rostos.");
   await initYunet();
 
-  info = { landmarker: lmDelegate, recognizer: `${used.toUpperCase()} ${bestMs.toFixed(0)}ms ${ort.env.wasm.numThreads}t` };
+  info = {
+    landmarker: lmDelegate,
+    recognizer: `${used.toUpperCase()} ${Number.isFinite(bestMs) ? bestMs.toFixed(0) : "?"}ms ${ort.env.wasm.numThreads}t`,
+    ep: used,
+    threads: ort.env.wasm.numThreads,
+  };
   return info;
 }
 
@@ -474,6 +495,7 @@ async function analyze(t: number, bitmap: ImageBitmap, mode: "scan" | "full", ro
       roll,
       confidence,
       expression,
+      expressionMeasured: r.blend.length > 0,
       embedding,
     });
   }
@@ -492,6 +514,9 @@ const YUNET_SCORE = 0.7;
 let yunet: OrtTypes.InferenceSession | null = null;
 let yunetCanvas: OffscreenCanvas | null = null;
 let yunetCtx: OffscreenCanvasRenderingContext2D | null = null;
+// O worker processa um quadro de cada vez. Reutilizar a entrada evita alocar
+// quase 5 MB a cada segundo analisado sem alterar um unico valor do modelo.
+const yunetInput = new Float32Array(3 * YUNET_SIZE * YUNET_SIZE);
 
 async function initYunet() {
   if (yunet) return;
@@ -533,16 +558,15 @@ async function detectYunet(bitmap: ImageBitmap, ms: { draw: number; detect: numb
   yunetCtx!.drawImage(bitmap, 0, 0, dw, dh);
   const { data } = yunetCtx!.getImageData(0, 0, iw, ih);
   const plane = iw * ih;
-  const input = new Float32Array(3 * plane);
   for (let i = 0, p = 0; i < plane; i++, p += 4) {
-    input[i] = data[p + 2];             // B
-    input[plane + i] = data[p + 1];     // G
-    input[2 * plane + i] = data[p];     // R
+    yunetInput[i] = data[p + 2];             // B
+    yunetInput[plane + i] = data[p + 1];     // G
+    yunetInput[2 * plane + i] = data[p];     // R
   }
   ms.draw += performance.now() - c0;
 
   c0 = performance.now();
-  const out = await yunet!.run({ [yunet!.inputNames[0]]: new ort.Tensor("float32", input, [1, 3, ih, iw]) });
+  const out = await yunet!.run({ [yunet!.inputNames[0]]: new ort.Tensor("float32", yunetInput, [1, 3, ih, iw]) });
   ms.detect += performance.now() - c0;
 
   const faces: YuFace[] = [];
@@ -674,6 +698,7 @@ async function analyzeFast(t: number, bitmap: ImageBitmap): Promise<FrameResult>
       roll,
       confidence: f.score,
       expression,
+      expressionMeasured: false,
       embedding,
     });
   }
@@ -790,7 +815,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
   const msg = e.data;
   try {
     if (msg.type === "init") {
-      const i = await init(msg.id);
+      const i = await init(msg.id, msg.prefs);
       post({ id: msg.id, type: "ready", info: i });
     } else if (msg.type === "config") {
       Object.assign(tiling, msg.tiling);

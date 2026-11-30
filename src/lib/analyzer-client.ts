@@ -1,6 +1,6 @@
 // Ponte entre a interface e o Web Worker de analise.
 import { perf } from "./video";
-import type { Box, EngineInfo, FrameResult, Posture, WorkerRequest, WorkerResponse } from "./types";
+import type { Box, EngineInfo, EnginePrefs, FrameResult, Posture, WorkerRequest, WorkerResponse } from "./types";
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void };
 
@@ -11,7 +11,9 @@ export class AnalyzerClient {
   onProgress?: (message: string) => void;
 
   /** maxThreads limita as threads do WASM quando ha varios workers em paralelo */
+  private threadsOverride?: number;
   constructor(maxThreads?: number) {
+    this.threadsOverride = maxThreads;
     this.worker = new Worker("/analyzer.worker.js", { name: maxThreads ? `threads=${maxThreads}` : "main" });
     this.worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
       const msg = e.data;
@@ -43,7 +45,7 @@ export class AnalyzerClient {
   }
 
   init(): Promise<EngineInfo> {
-    return this.call<EngineInfo>({ type: "init" });
+    return this.call<EngineInfo>({ type: "init", prefs: loadPrefs(this.threadsOverride) } as WorkerRequest);
   }
 
   async analyze(t: number, bitmap: ImageBitmap, opts: { mode?: "scan" | "full"; roi?: Box } = {}): Promise<FrameResult> {
@@ -79,10 +81,10 @@ export function poolSize() {
 }
 
 /** O primeiro e o worker principal; os outros sao extras so para a varredura. */
-export function getScanPool(onProgress?: (m: string) => void) {
+export function getScanPool(onProgress?: (m: string) => void, size?: number) {
   const main = getAnalyzer(onProgress);
   if (!pool) {
-    const n = poolSize();
+    const n = size ?? poolSize();
     const threads = Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / n));
     const extras = Array.from({ length: n - 1 }, () => new AnalyzerClient(threads));
     const clients = [main.client, ...extras];
@@ -106,6 +108,7 @@ export function getAnalyzer(onProgress?: (m: string) => void) {
   shared.onProgress = onProgress;
   if (!ready) {
     ready = shared.init().then((i) => {
+      savePrefs(i);
       (window as unknown as { __fdpEngine: EngineInfo }).__fdpEngine = i;
       (window as unknown as { __fdpClient: AnalyzerClient }).__fdpClient = shared!;
       return i;
@@ -115,4 +118,25 @@ export function getAnalyzer(onProgress?: (m: string) => void) {
     });
   }
   return { client: shared, ready };
+}
+
+const PREFS_KEY = "fdp-motor-v1";
+
+/** Motor ja medido neste computador (GPU ou CPU, acelerador, threads). */
+function loadPrefs(threadsOverride?: number): EnginePrefs | undefined {
+  try {
+    const p = JSON.parse(localStorage.getItem(PREFS_KEY) || "null") as EnginePrefs | null;
+    if (!p || !p.ep || !p.landmarker) return undefined;
+    return threadsOverride ? { ...p, threads: threadsOverride } : p;
+  } catch {
+    return undefined;
+  }
+}
+
+function savePrefs(i: EngineInfo) {
+  try {
+    if (i.ep && i.threads) localStorage.setItem(PREFS_KEY, JSON.stringify({ landmarker: i.landmarker, ep: i.ep, threads: i.threads }));
+  } catch {
+    /* sem armazenamento: mede de novo na proxima vez */
+  }
 }

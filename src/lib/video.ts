@@ -4,20 +4,31 @@
 export const perf = { seek: 0, bitmap: 0, grabs: 0, analyze: 0, analyzes: 0, w: { draw: 0, detect: 0, measure: 0, embed: 0, skipped: 0, reused: 0 } as Record<string, number> };
 if (typeof window !== "undefined") (window as unknown as { __fdpPerf: typeof perf }).__fdpPerf = perf;
 
+/** Arquivo escolhido no computador ou previa servida pela API local. */
+export type VideoInput = File | {
+  url: string;
+  name: string;
+  size: number;
+  lastModified: number;
+  type: string;
+};
+
 export class VideoSource {
   readonly video: HTMLVideoElement;
   readonly url: string;
 
-  private constructor(video: HTMLVideoElement, url: string) {
+  private constructor(video: HTMLVideoElement, url: string, private ownsUrl = false) {
     this.video = video;
     this.url = url;
   }
 
-  static async open(file: File, video: HTMLVideoElement): Promise<VideoSource> {
-    const url = URL.createObjectURL(file);
+  static async open(input: VideoInput, video: HTMLVideoElement): Promise<VideoSource> {
+    const ownsUrl = input instanceof File;
+    const url = ownsUrl ? URL.createObjectURL(input) : input.url;
     video.muted = true;
     video.playsInline = true;
     video.preload = "auto";
+    if (!ownsUrl) video.crossOrigin = "anonymous";
     video.src = url;
     await new Promise<void>((resolve, reject) => {
       const ok = () => { cleanup(); resolve(); };
@@ -31,7 +42,7 @@ export class VideoSource {
     });
     if (!video.videoWidth || !video.videoHeight) throw new Error("formato");
     if (!Number.isFinite(video.duration) || video.duration <= 0) throw new Error("duracao");
-    return new VideoSource(video, url);
+    return new VideoSource(video, url, ownsUrl);
   }
 
   /**
@@ -46,11 +57,19 @@ export class VideoSource {
     v.muted = true;
     v.playsInline = true;
     v.preload = "auto";
+    if (!this.ownsUrl) v.crossOrigin = "anonymous";
     v.src = this.url;
-    await new Promise<void>((resolve, reject) => {
-      v.addEventListener("loadeddata", () => resolve(), { once: true });
-      v.addEventListener("error", () => reject(new Error("formato")), { once: true });
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        v.addEventListener("loadeddata", () => resolve(), { once: true });
+        v.addEventListener("error", () => reject(new Error("formato")), { once: true });
+      });
+    } catch (error) {
+      v.removeAttribute("src");
+      v.load();
+      v.remove();
+      throw error;
+    }
     const c = new VideoSource(v, this.url);
     c.isClone = true;
     return c;
@@ -142,10 +161,10 @@ export class VideoSource {
       this.video.remove();
       return;
     }
-    URL.revokeObjectURL(this.url);
+    if (this.ownsUrl) URL.revokeObjectURL(this.url);
   }
 }
 
-export function fileKey(file: File) {
+export function fileKey(file: VideoInput) {
   return `${file.name}|${file.size}|${file.lastModified}`;
 }

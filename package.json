@@ -8,12 +8,14 @@
     "build:worker": "node scripts/build-worker.mjs",
     "setup:assets": "node scripts/copy-wasm.mjs",
     "postinstall": "node scripts/copy-wasm.mjs",
-    "frame:api": "node --env-file-if-exists=.env.frame-api scripts/frame-api.mjs"
+    "frame:api": "node --env-file-if-exists=.env.frame-api scripts/frame-api.mjs",
+    "empacotar": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/empacotar.ps1"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.2.3",
     "jszip": "^3.10.2",
     "next": "^15.5.29",
+    "onnxruntime-node": "^1.31.1",
     "onnxruntime-web": "^1.31.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

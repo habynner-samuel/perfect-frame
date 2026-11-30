@@ -1,0 +1,33 @@
+FRAME DO PREGADOR
+Encontra o pregador no vídeo do culto e separa os frames com a melhor pose.
+
+COMO INSTALAR (Windows 10 ou 11)
+1. Descompacte o arquivo .zip inteiro (botão direito > Extrair tudo).
+2. Dentro da pasta, dê dois cliques em "Instalar.cmd".
+3. Se o Windows perguntar, permita. O instalador baixa o que faltar
+   (Node.js, Python, yt-dlp e FFmpeg). Precisa de internet.
+4. No fim, o app abre sozinho no navegador.
+
+COMO ABRIR DEPOIS
+Dois cliques no atalho "Frame do Pregador" na área de trabalho
+(também fica no menu Iniciar).
+
+COMO FECHAR
+Menu Iniciar > Frame do Pregador > "Fechar Frame do Pregador".
+Fechar só a aba do navegador deixa o app rodando em segundo plano.
+
+COMO ATUALIZAR
+Baixe o pacote novo e rode o "Instalar.cmd" de novo. Suas análises salvas
+continuam no navegador.
+
+COMO REMOVER
+Menu Iniciar > Frame do Pregador > "Desinstalar Frame do Pregador".
+
+OBSERVAÇÕES
+- Use o Google Chrome ou o Microsoft Edge.
+- Tudo roda no seu computador. O vídeo não é enviado para lugar nenhum.
+- O link do YouTube usa a sua internet para baixar o vídeo. Se parar de
+  funcionar (o YouTube muda com frequência), rode o "Instalar.cmd" de novo:
+  ele atualiza o yt-dlp.
+- Se algo der errado, veja os arquivos da pasta "logs" em
+  %LOCALAPPDATA%\FrameDoPregador

@@ -4,21 +4,24 @@ import JSZip from "jszip";
 import { ImportView, type ImportHandle } from "@/components/Home";
 import { ResultsView } from "@/components/Results";
 import { Accent, Shell, StepHero } from "@/components/Shell";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 import { getAnalyzer, getScanPool } from "@/lib/analyzer-client";
 import { groupPeople } from "@/lib/people";
 import {
-  cropPng, download, fullPng, makePreviews, makeThumbs, runScan, selectBest, timeLabel,
+  cropPng, download, fullPng, makePreviews, makeThumbs, recoverFaces, runScan, selectBest, timeLabel,
   type ScanProgress,
 } from "@/lib/pipeline";
-import { deleteScan, listScans, loadScan, type ScanSummary } from "@/lib/storage";
+import { saveScan, deleteScan, listScans, loadScan, type ScanSummary } from "@/lib/storage";
 import type { EngineInfo, Person, Pick, ScanData, ScanSettings } from "@/lib/types";
-import { fileKey, VideoSource } from "@/lib/video";
-import { exportFrames, fetchPreview, importAvailable, importPreview, videoIdOf } from "@/lib/frame-import";
+import { fileKey, VideoSource, type VideoInput } from "@/lib/video";
+import { exportFrames, fetchPreview, fetchScan, importAvailable, importPreview, uploadForScan, videoIdOf, type ImportJob, type NativeScan } from "@/lib/frame-import";
 
 type Phase = "inicio" | "varredura" | "resultado";
 type Notice = { kind: "error" | "info"; text: string } | null;
-type Resume = { file: File; saved: ScanData; displayName?: string } | null;
+type Resume = { file: VideoInput; saved: ScanData; displayName?: string } | null;
+
+/** Varredura rapida: um quadro a cada 2 s (o refinamento olha os vizinhos). */
+const SCAN_EVERY = 2;
 
 const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv)$/i;
 
@@ -54,6 +57,8 @@ export default function Page() {
   const ytRef = useRef<{ jobId: string; title: string } | null>(null);
   /** fotos em alta ja recebidas da API, por instante (segundos) */
   const hqCache = useRef(new Map<number, HTMLCanvasElement>());
+  /** busca das fotos em alta ja em andamento (comeca sozinha apos a selecao) */
+  const hqPending = useRef<Promise<void> | null>(null);
   const dlAbort = useRef<AbortController | null>(null);
 
   const [phase, setPhase] = useState<Phase>("inicio");
@@ -72,15 +77,25 @@ export default function Page() {
   const [recents, setRecents] = useState<ScanSummary[]>([]);
   const [ytAvailable, setYtAvailable] = useState(false);
   const [dl, setDl] = useState<{ loaded: number; total: number } | null>(null);
+  /** analise rapida (app local): em que etapa esta, para a lista de etapas na tela */
+  const [fast, setFast] = useState<{ kind: "youtube" | "upload"; stage: "download" | "upload" | "scan" | "people" } | null>(null);
   const refreshRecents = useCallback(() => { listScans().then(setRecents); }, []);
 
   useEffect(() => {
     const p = supportProblem();
     if (p) setNotice({ kind: "error", text: p });
-    // ja comeca a baixar os modelos em segundo plano
-    if (!p) getAnalyzer().ready.then(setEngine).catch(() => {});
+    // Prepara tambem os leitores de varredura enquanto a pessoa escolhe o
+    // arquivo (ou enquanto a previa do YouTube e baixada).
     refreshRecents();
-    importAvailable().then(setYtAvailable);
+    // Com o app local (analise rapida nativa), o navegador so refina as fotos:
+    // carrega 2 leitores em vez de 3, sem disputar o processador com a varredura.
+    importAvailable().then((available) => {
+      setYtAvailable(available);
+      if (p) return;
+      getScanPool(undefined, available ? 2 : undefined).ready.then(([main]) => setEngine(main)).catch(() => {
+        getAnalyzer().ready.then(setEngine).catch(() => {});
+      });
+    });
   }, [refreshRecents]);
 
   /** Garante que so uma tarefa usa o video por vez. */
@@ -95,6 +110,7 @@ export default function Page() {
 
   const reset = useCallback(() => {
     shownRef.current.clear();
+    setFast(null);
     dlAbort.current?.abort();
     setDl(null);
     ytRef.current = null;
@@ -124,13 +140,21 @@ export default function Page() {
       setSelected(index);
       setPicks([]);
       setSelecting({ done: 0, total: 0, label: "Escolhendo as melhores fotos" });
-      const { client } = getAnalyzer();
+      const { client, ready } = getAnalyzer();
       try {
+        // com a varredura nativa, os modelos do navegador terminam de carregar aqui
+        await ready;
+        let refiners = [client];
+        try {
+          const pool = getScanPool();
+          await pool.ready;
+          refiners = pool.clients.slice(0, 2);
+        } catch { /* refinamento sequencial continua disponivel */ }
         const result = await withVideo(async () => {
           if (ctrl.signal.aborted) throw new DOMException("cancelado", "AbortError");
           const label = more ? "Procurando outras fotos" : "Escolhendo as melhores fotos";
           const res = await selectBest(
-            src, client, scan, list[index], settings.count, settings.minGap, fpsRef.current,
+            src, refiners, scan, list[index], settings.count, settings.minGap, fpsRef.current,
             (p) => !ctrl.signal.aborted && setSelecting({ ...p, label }),
             ctrl.signal,
             exclude
@@ -143,6 +167,7 @@ export default function Page() {
           shownRef.current.set(index, [...exclude, ...result.map((p) => p.t)]);
           setPicks(result);
           setSelecting(null);
+          prefetchHq(result.map((p) => p.t));
           if (more && !result.length) {
             setNotice({
               kind: "info",
@@ -160,7 +185,7 @@ export default function Page() {
   );
 
   const startScan = useCallback(
-    async (file: File, saved: ScanData | null, displayName?: string) => {
+    async (file: VideoInput, saved: ScanData | null, displayName?: string, native?: NativeScan) => {
       setResume(null);
       setNotice(null);
       const video = videoRef.current!;
@@ -185,25 +210,26 @@ export default function Page() {
       window.scrollTo({ top: 0, behavior: "smooth" });
 
       const { client, ready } = getAnalyzer((m) => setStatus(m));
-      try {
-        setEngine(await ready);
-      } catch {
-        setPhase("inicio");
-        setNotice({ kind: "error", text: "Não foi possível carregar os modelos de análise. Confira sua internet e recarregue a página." });
-        return;
-      }
-
       // workers extras para analisar em paralelo; se algum falhar, segue so com o principal
       let scanners = [client];
-      try {
-        const pool = getScanPool((m) => setStatus(m));
-        await pool.ready;
-        scanners = pool.clients;
-      } catch {
-        scanners = [client];
+      if (!native && !saved?.done) {
+        try {
+          setEngine(await ready);
+        } catch {
+          setPhase("inicio");
+          setNotice({ kind: "error", text: "Não foi possível carregar os modelos de análise. Confira sua internet e recarregue a página." });
+          return;
+        }
+        try {
+          const pool = getScanPool((m) => setStatus(m));
+          await pool.ready;
+          scanners = pool.clients;
+        } catch {
+          scanners = [client];
+        }
       }
 
-      const interval = saved?.interval ?? settings.interval;
+      const interval = native?.interval ?? saved?.interval ?? settings.interval;
       const totalFrames = Math.floor(Math.max(0, src.duration - 0.05) / interval) + 1;
       const data: ScanData = saved ?? {
         key: fileKey(file),
@@ -212,13 +238,14 @@ export default function Page() {
         duration: src.duration,
         width: src.width,
         height: src.height,
-        nextIndex: 0,
-        totalFrames,
-        frames: [],
-        done: false,
+        nextIndex: native ? native.frames.length : 0,
+        totalFrames: native ? native.frames.length : totalFrames,
+        frames: native ? native.frames : [],
+        done: Boolean(native),
         updatedAt: Date.now(),
       };
       scanRef.current = data;
+      if (native) void saveScan(data);
 
       const ctrl = new AbortController();
       scanAbort.current = ctrl;
@@ -232,6 +259,14 @@ export default function Page() {
           }
           await withVideo(() => runScan(src, scanners, data, setProgress, ctrl.signal, pv));
         }
+        if (!native && !ctrl.signal.aborted && !groupPeople(data.frames).length) {
+          setStatus("Tentando detecção ampliada de rostos");
+          await withVideo(() => recoverFaces(src, client, data, (done, total) => {
+            if (done === 0 || done === total || done % 4 === 0) {
+              setStatus(`Tentando detecção ampliada de rostos · ${done}/${total}`);
+            }
+          }, ctrl.signal));
+        }
       } catch {
         if (!ctrl.signal.aborted) {
           setPhase("inicio");
@@ -242,13 +277,17 @@ export default function Page() {
       if (ctrl.signal.aborted) return;
 
       setStatus("Separando as pessoas");
+      if (native) setFast((f) => (f ? { ...f, stage: "people" } : f));
       await new Promise((r) => setTimeout(r, 30));
       const found = groupPeople(data.frames);
       if (!found.length) {
+        const detected = data.frames.reduce((sum, frame) => sum + frame.faces.length, 0);
         reset();
         setNotice({
           kind: "error",
-          text: "Não encontramos rostos com clareza nesse vídeo. Tente um intervalo de análise menor ou um vídeo com o pregador mais próximo da câmera.",
+          text: detected
+            ? "Encontramos alguns rostos, mas nenhum apareceu com frequência suficiente para identificar uma pessoa com confiança. Tente o arquivo original em melhor qualidade."
+            : "A detecção ampliada também não encontrou rostos neste vídeo. Tente o arquivo original em melhor qualidade ou um trecho em que o pregador apareça maior.",
         });
         return;
       }
@@ -266,12 +305,45 @@ export default function Page() {
     [settings.interval, withVideo, reset, choosePerson]
   );
 
+  /** Mostra o andamento da tarefa da Frame API (baixar e varrer). */
+  const showJob = (j: ImportJob) => {
+    if (j.title && j.kind !== "upload") setFileName(j.title);
+    if (j.state === "downloading") {
+      setStatus("Baixando o vídeo do YouTube");
+      setProgress(null);
+    }
+    if (j.state === "scanning") {
+      setDl(null);
+      setFast((f) => (f ? { ...f, stage: "scan" } : f));
+      const done = j.scanProgress?.done ?? 0, total = j.scanProgress?.total ?? 0;
+      setStatus("Procurando rostos no vídeo");
+      if (total) setProgress({ done, total, videoSeconds: (done / total) * (j.duration ?? 0), etaSeconds: null, facesFound: 0 });
+    }
+  };
+
+  /** Busca as fotos em alta assim que a selecao termina (o download fica instantaneo). */
+  const prefetchHq = (times: number[]) => {
+    const yt = ytRef.current;
+    if (!yt) return;
+    const wanted = [...new Set(times)].filter((t) => !hqCache.current.has(t)).slice(0, 30);
+    if (!wanted.length) return;
+    const run = exportFrames(yt.jobId, wanted, () => {})
+      .then(({ frames }) => { for (const [t, c] of frames) hqCache.current.set(t, c); })
+      .catch((e) => console.warn("[alta] busca antecipada falhou:", e))
+      .finally(() => { if (hqPending.current === run) hqPending.current = null; });
+    hqPending.current = run;
+  };
+
   const onFile = useCallback(
-    async (file: File, displayName?: string) => {
+    async (file: VideoInput, displayName?: string, native?: NativeScan) => {
       setNotice(null);
       if (!displayName) ytRef.current = null;
       if (!file.type.startsWith("video/") && !VIDEO_EXT.test(file.name)) {
         setNotice({ kind: "error", text: "Esse arquivo não é um vídeo. Escolha um arquivo MP4, MOV ou WebM." });
+        return;
+      }
+      if (native) {
+        startScan(file, null, displayName, native);
         return;
       }
       const saved = await loadScan(fileKey(file));
@@ -279,9 +351,33 @@ export default function Page() {
         setResume({ file, saved, displayName });
         return;
       }
+      // App no computador: a varredura rapida (nativa) faz em segundos o que o
+      // navegador levaria minutos. Se falhar, o navegador assume.
+      if (ytAvailable && file instanceof File) {
+        const ctrl = new AbortController();
+        dlAbort.current = ctrl;
+        setFileName(file.name);
+        setProgress(null);
+        setDl(null);
+        setPhase("varredura");
+        setFast({ kind: "upload", stage: "upload" });
+        setStatus("Abrindo o vídeo");
+        try {
+          const job = await uploadForScan(file, SCAN_EVERY, (j) => showJob(j), ctrl.signal);
+          const scan = await fetchScan(job);
+          if (ctrl.signal.aborted) return;
+          console.info(`[rapida] ${scan.frames.length} quadros em ${job.scanSeconds ?? "?"} s`);
+          startScan(file, null, undefined, scan);
+          return;
+        } catch (e) {
+          if (ctrl.signal.aborted || (e as DOMException)?.name === "AbortError") return;
+          console.warn("[rapida] indisponivel, analisando no navegador:", e);
+          setFast(null);
+        }
+      }
       startScan(file, null, displayName);
     },
-    [startScan]
+    [startScan, ytAvailable]
   );
 
   /**
@@ -297,23 +393,22 @@ export default function Page() {
       setProgress(null);
       setDl({ loaded: 0, total: 0 });
       setStatus("Preparando a importação");
+      setFast({ kind: "youtube", stage: "download" });
       setPhase("varredura");
       window.scrollTo({ top: 0, behavior: "smooth" });
       const t0 = performance.now();
       try {
-        const job = await importPreview(link, (j) => {
-          if (j.title) setFileName(j.title);
-          if (j.state === "downloading") setStatus("Baixando a versão leve (até 360p) no servidor");
-        }, ctrl.signal);
+        const job = await importPreview(link, (j) => showJob(j), ctrl.signal, SCAN_EVERY);
         if (ctrl.signal.aborted) return;
-        setStatus("Recebendo a prévia");
-        const file = await fetchPreview(job, videoIdOf(link) ?? job.id);
+        setStatus("Abrindo a prévia");
+        const file = fetchPreview(job, videoIdOf(link) ?? job.id);
+        const scan = job.scanUrl ? await fetchScan(job).catch(() => undefined) : undefined;
         console.info(`[import] prévia pronta em ${((performance.now() - t0) / 1000).toFixed(1)} s`);
         const title = job.title || "Vídeo do YouTube";
         ytRef.current = { jobId: job.id, title };
         hqCache.current.clear();
         setDl(null);
-        await onFile(file, title);
+        await onFile(file, title, scan);
       } catch (e) {
         if (ctrl.signal.aborted || (e as DOMException)?.name === "AbortError") return;
         setDl(null);
@@ -334,6 +429,7 @@ export default function Page() {
   };
 
   const cancelScan = () => {
+    setFast(null);
     if (dl) {
       dlAbort.current?.abort();
       setDl(null);
@@ -362,11 +458,16 @@ export default function Page() {
   const frameFor = async (p: Pick): Promise<HTMLCanvasElement> => {
     const yt = ytRef.current;
     if (!yt) return srcRef.current!.canvasAt(p.t);
+    if (hqPending.current) {
+      setNotice({ kind: "info", text: "Terminando de buscar as fotos em alta qualidade..." });
+      await hqPending.current;
+      setNotice(null);
+    }
     const hit = hqCache.current.get(p.t);
     if (hit) return hit;
     const wanted = [...new Set([...picks.map((x) => x.t), p.t])].filter((t) => !hqCache.current.has(t)).slice(0, 30);
     if (!wanted.includes(p.t)) wanted[wanted.length - 1] = p.t;
-    setNotice({ kind: "info", text: `Preparando ${wanted.length} fotos em alta qualidade no servidor. Na primeira vez ele baixa o vídeo em até 1080p.` });
+    setNotice({ kind: "info", text: `Buscando ${wanted.length} fotos em alta qualidade...` });
     const t0 = performance.now();
     const { frames, source } = await exportFrames(yt.jobId, wanted, (j) => {
       if (j.state === "exporting") setNotice({ kind: "info", text: `Preparando ${wanted.length} fotos em alta qualidade no servidor...` });
@@ -441,14 +542,48 @@ export default function Page() {
           <StepHero
             step={1}
             title={<>Analisando <Accent>o vídeo</Accent></>}
-            subtitle={<>Pode deixar rodando. Faltam <strong className="font-semibold text-ink">{etaText}</strong>. O progresso é salvo sozinho.</>}
+            subtitle={
+              fast
+                ? "Leva cerca de 30 segundos. Pode deixar esta aba aberta."
+                : <>Pode deixar rodando. Faltam <strong className="font-semibold text-ink">{etaText}</strong>. O progresso é salvo sozinho.</>
+            }
             actions={
               <Button variant="outline" onClick={cancelScan}>
-                Pausar análise
+                {fast ? "Cancelar" : "Pausar análise"}
               </Button>
             }
           />
 
+          {fast ? (
+            <ol className="mt-10 max-w-[560px] space-y-3" aria-live="polite">
+              {(fast.kind === "youtube"
+                ? [["download", "Baixando o vídeo do YouTube"], ["scan", "Procurando o pregador no vídeo"], ["people", "Separando as pessoas e escolhendo as fotos"]]
+                : [["upload", "Abrindo o arquivo"], ["scan", "Procurando o pregador no vídeo"], ["people", "Separando as pessoas e escolhendo as fotos"]]
+              ).map(([key, label], i, all) => {
+                const current = all.findIndex(([k]) => k === fast.stage);
+                const state = i < current ? "done" : i === current ? "now" : "next";
+                return (
+                  <li key={key} className="flex items-center gap-4 rounded-[14px] bg-surface p-4 shadow-[var(--shadow-card)]">
+                    <span
+                      className={`grid h-8 w-8 shrink-0 place-items-center rounded-full text-[14px] font-semibold ${
+                        state === "done" ? "bg-blue text-white" : state === "now" ? "border-2 border-blue text-blue" : "border border-hairline text-ink-3"
+                      }`}
+                    >
+                      {state === "done" ? <Icon name="check" className="h-4 w-4" /> : i + 1}
+                    </span>
+                    <span className={`flex-1 text-[17px] ${state === "next" ? "text-ink-3" : "text-ink"}`}>{label}</span>
+                    {state === "now" && key === "scan" && progress && (
+                      <span className="text-[15px] font-semibold tabular-nums text-blue">{Math.floor(pct)}%</span>
+                    )}
+                    {state === "now" && !(key === "scan" && progress) && (
+                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue border-t-transparent" aria-hidden />
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          ) : (
+            <>
           <div className="mt-10 flex flex-wrap items-end gap-x-10 gap-y-4">
             <p className="title text-[96px] tabular-nums text-ink" aria-live="polite">{Math.floor(pct)}%</p>
             <dl className="mb-3 grid grid-cols-3 gap-x-8 text-[14px]">
@@ -470,8 +605,11 @@ export default function Page() {
             <div className="h-full rounded-full bg-blue transition-[width] duration-300" style={{ width: `${Math.max(1, pct)}%` }} />
           </div>
           <p className="mt-2 truncate text-[13px] text-ink-2">{status} · {fileName}</p>
+            </>
+          )}
+          {fast && <p className="mt-4 truncate text-[13px] text-ink-2">{fileName}</p>}
 
-          <div className="mt-8 grid aspect-video w-full max-w-[880px] place-items-center overflow-hidden rounded-[18px] bg-ink shadow-[var(--shadow-card)]">
+          <div className={`${fast ? "hidden" : "grid"} mt-8 aspect-video w-full max-w-[880px] place-items-center overflow-hidden rounded-[18px] bg-ink shadow-[var(--shadow-card)]`}>
             <canvas ref={previewRef} className="max-h-full max-w-full" aria-label="Quadro sendo analisado" />
           </div>
         </div>

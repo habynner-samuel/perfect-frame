@@ -32,44 +32,12 @@ export const ImportView = forwardRef<ImportHandle, {
       <StepHero
         step={0}
         title={<>Escolha o vídeo <Accent>da pregação</Accent></>}
-        subtitle="O site encontra o pregador e separa os frames com a melhor pose, prontos para a arte de divulgação."
-        actions={
-          <>
-            <Button onClick={open}>
-              <Icon name="upload" className="h-4 w-4" /> Escolher arquivo
-            </Button>
-            <span className="text-[14px] text-ink-2">ou arraste o vídeo para a área abaixo</span>
-          </>
+        subtitle={
+          onYouTube
+            ? "Cole o link do YouTube ou use o arquivo do computador. Em cerca de 30 segundos o pregador aparece com as melhores fotos."
+            : "Use o arquivo do vídeo do culto. O site encontra o pregador e separa as fotos com a melhor pose."
         }
       />
-
-      {onYouTube && (
-        <Card className="mt-10 p-6">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (link.trim()) onYouTube(link.trim());
-            }}
-          >
-            <label htmlFor="link-youtube" className="block text-[17px] font-semibold">Importar do YouTube</label>
-            <p className="mt-1 text-[14px] text-ink-2">
-              Baixa uma versão leve só para analisar. As fotos escolhidas saem da versão em alta qualidade.
-            </p>
-            <div className="mt-4 flex flex-col gap-3 sm:flex-row">
-              <input
-                id="link-youtube"
-                type="url"
-                inputMode="url"
-                placeholder="https://www.youtube.com/watch?v=..."
-                value={link}
-                onChange={(e) => setLink(e.target.value)}
-                className="h-11 flex-1 rounded-[12px] border border-hairline bg-surface px-4 text-[17px] text-ink placeholder:text-ink-3 focus:border-blue focus:outline-none"
-              />
-              <Button type="submit" disabled={!link.trim()}>Importar</Button>
-            </div>
-          </form>
-        </Card>
-      )}
 
       {notice && (
         <div
@@ -80,22 +48,62 @@ export const ImportView = forwardRef<ImportHandle, {
         </div>
       )}
 
-      <div
-        onDragOver={(e) => { e.preventDefault(); setOver(true); }}
-        onDragLeave={() => setOver(false)}
-        onDrop={(e) => { e.preventDefault(); setOver(false); pick(e.dataTransfer.files); }}
-        onClick={open}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && open()}
-        aria-label="Área para soltar o vídeo"
-        className={`mt-10 flex min-h-[220px] cursor-pointer flex-col items-center justify-center rounded-[18px] border-2 border-dashed px-6 text-center transition-colors duration-200 ${
-          over ? "border-blue bg-[#e8f2fd]" : "border-hairline bg-surface hover:border-ink-3"
-        }`}
-      >
-        <Icon name="upload" className="h-8 w-8 text-ink-3" />
-        <p className="mt-4 text-[21px] font-semibold">Solte o vídeo aqui</p>
-        <p className="mt-1 text-[14px] text-ink-2">MP4, MOV ou WebM. Pode ser o culto inteiro. Nada é enviado.</p>
+      {/* Duas formas de comecar, com o mesmo peso: escolha uma */}
+      <div className={`mt-10 grid gap-4 ${onYouTube ? "md:grid-cols-2" : ""}`}>
+        {onYouTube && (
+          <Card className="flex flex-col p-6">
+            <form
+              className="flex flex-1 flex-col"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (link.trim()) onYouTube(link.trim());
+              }}
+            >
+              <p className="kicker text-blue">Opção 1</p>
+              <label htmlFor="link-youtube" className="mt-2 block text-[21px] font-semibold leading-tight">Link do YouTube</label>
+              <p className="mt-1 text-[14px] text-ink-2">
+                Analisa uma versão leve e baixa as fotos escolhidas em alta qualidade (até 1080p).
+              </p>
+              <div className="mt-auto pt-6">
+                <input
+                  id="link-youtube"
+                  type="url"
+                  inputMode="url"
+                  placeholder="Cole o link aqui"
+                  value={link}
+                  onChange={(e) => setLink(e.target.value)}
+                  className="h-11 w-full rounded-[12px] border border-hairline bg-surface px-4 text-[17px] text-ink placeholder:text-ink-3 focus:border-blue focus:outline-none"
+                />
+                <Button type="submit" className="mt-3 w-full" disabled={!link.trim()}>
+                  Analisar o vídeo
+                </Button>
+              </div>
+            </form>
+          </Card>
+        )}
+
+        <Card className="flex flex-col p-6">
+          {onYouTube && <p className="kicker text-blue">Opção 2</p>}
+          <p className={`${onYouTube ? "mt-2" : ""} text-[21px] font-semibold leading-tight`}>Arquivo do computador</p>
+          <p className="mt-1 text-[14px] text-ink-2">MP4, MOV ou WebM. Pode ser o culto inteiro. O vídeo não sai do seu computador.</p>
+          <div
+            onDragOver={(e) => { e.preventDefault(); setOver(true); }}
+            onDragLeave={() => setOver(false)}
+            onDrop={(e) => { e.preventDefault(); setOver(false); pick(e.dataTransfer.files); }}
+            onClick={open}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && open()}
+            aria-label="Área para soltar o vídeo"
+            className={`mt-6 flex min-h-[120px] flex-1 cursor-pointer flex-col items-center justify-center rounded-[14px] border-2 border-dashed px-6 text-center transition-colors duration-200 ${
+              over ? "border-blue bg-[#e8f2fd]" : "border-hairline hover:border-ink-3"
+            }`}
+          >
+            <Icon name="upload" className="h-6 w-6 text-ink-3" />
+            <p className="mt-2 text-[15px] font-semibold">Solte o vídeo aqui</p>
+            <p className="text-[13px] text-ink-2">ou clique para escolher</p>
+          </div>
+        </Card>
       </div>
       <input
         ref={input}
@@ -105,16 +113,9 @@ export const ImportView = forwardRef<ImportHandle, {
         onChange={(e) => { pick(e.target.files); e.target.value = ""; }}
       />
 
-      <div className="mt-4 space-y-3">
-        <Disclosure title="Ajustes da análise" hint="Opcional. O padrão funciona bem para a maioria dos cultos.">
-          <SettingsFields settings={settings} onSettings={onSettings} />
-        </Disclosure>
-        <Disclosure title="Só tem o link do YouTube?" hint="Como conseguir o arquivo da pregação.">
-          <p className="text-[15px] leading-[1.5] text-ink-2">
-            Se a pregação está no canal da igreja, abra o YouTube Studio, vá em Conteúdo, clique nos três pontos do vídeo
-            e escolha Baixar. Ou peça o arquivo à equipe de mídia: ele vem com a melhor qualidade. O vídeo é lido no seu
-            computador e não é enviado para lugar nenhum.
-          </p>
+      <div className="mt-4">
+        <Disclosure title="Ajustes" hint="Opcional. Quantas fotos você quer e a distância entre elas.">
+          <SettingsFields settings={settings} onSettings={onSettings} showInterval={!onYouTube} />
         </Disclosure>
       </div>
 
@@ -122,7 +123,7 @@ export const ImportView = forwardRef<ImportHandle, {
         <h2 className="text-[17px] font-semibold">Como funciona</h2>
         <ol className="mt-4 grid gap-3 md:grid-cols-3">
           {[
-            ["Encontra os rostos", "O site olha o vídeo inteiro e acha todas as pessoas."],
+            ["Encontra os rostos", "Olha o vídeo inteiro e acha todas as pessoas."],
             ["Marca o pregador", "Quem mais aparece em destaque já vem selecionado."],
             ["Separa as melhores", "Nítidas, de frente, eretas e de olhos abertos. Em PNG e no recorte 4:5."],
           ].map(([t, d], i) => (

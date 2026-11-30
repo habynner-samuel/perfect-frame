@@ -1,7 +1,7 @@
 // Etapas do processo: varredura do video, miniaturas, selecao e exportacao.
 import type { AnalyzerClient } from "./analyzer-client";
 import { cosine } from "./geometry";
-import { baseScore, crop45, expressionScore, personStats } from "./scoring";
+import { baseScore, crop45, expressionScore, frontalScore, personStats } from "./scoring";
 import { saveScan } from "./storage";
 import type { FaceRecord, FrameResult, Person, Pick, ScanData } from "./types";
 import type { VideoSource } from "./video";
@@ -36,10 +36,14 @@ export async function runScan(
   // analisa os frames w, w+n, w+2n... Os resultados entram na ordem do video.
   const n = analyzers.length;
   const sources: VideoSource[] = [src];
-  try {
-    for (let w = 1; w < n; w++) sources.push(await src.clone());
-  } catch {
-    /* sem leitor extra: as faixas dividem o mesmo video */
+  if (n > 1) {
+    const opened = await Promise.allSettled(Array.from({ length: n - 1 }, () => src.clone()));
+    if (opened.every((result) => result.status === "fulfilled")) {
+      sources.push(...opened.map((result) => (result as PromiseFulfilledResult<VideoSource>).value));
+    } else {
+      for (const result of opened) if (result.status === "fulfilled") result.value.dispose();
+      // Sem todos os leitores extras, as faixas dividem o mesmo video.
+    }
   }
   const results = new Map<number, FrameResult>();
   let next = startIndex;
@@ -102,6 +106,38 @@ export async function runScan(
   return data;
 }
 
+/** Segunda passada apenas quando a varredura comum nao formou pessoa alguma.
+ * Usa o detector detalhado em amostras espalhadas pelo video, preservando os
+ * resultados ja encontrados e sem alterar o intervalo escolhido pelo usuario. */
+export async function recoverFaces(
+  src: VideoSource,
+  analyzer: AnalyzerClient,
+  data: ScanData,
+  onProgress: (done: number, total: number) => void,
+  signal: AbortSignal
+): Promise<void> {
+  const frames = data.frames;
+  const total = Math.min(frames.length, Math.max(24, Math.min(96, Math.ceil(data.duration / 30))));
+  if (!total) return;
+  const indexes = [...new Set(Array.from({ length: total }, (_, i) =>
+    Math.min(frames.length - 1, Math.floor(((i + 0.5) * frames.length) / total))
+  ))];
+  let done = 0;
+  onProgress(done, indexes.length);
+  for (const index of indexes) {
+    if (signal.aborted) throw new DOMException("cancelado", "AbortError");
+    const old = frames[index];
+    if (!old.faces.length) {
+      const result = await analyzer.analyze(old.t, await src.grab(old.t), { mode: "full" });
+      if (result.faces.length) frames[index] = result;
+    }
+    done++;
+    onProgress(done, indexes.length);
+    if (done % 12 === 0) await saveScan(data);
+  }
+  await saveScan(data);
+}
+
 /** Miniatura quadrada do melhor rosto de cada pessoa. */
 export async function makeThumbs(src: VideoSource, people: Person[]): Promise<void> {
   const c = document.createElement("canvas");
@@ -129,7 +165,7 @@ export interface SelectProgress {
 /** Escolhe e refina os melhores frames da pessoa. */
 export async function selectBest(
   src: VideoSource,
-  analyzer: AnalyzerClient,
+  analyzers: AnalyzerClient[],
   scan: ScanData,
   person: Person,
   count: number,
@@ -157,25 +193,39 @@ export async function selectBest(
   let pool = person.faces.filter(usable);
   if (pool.length < count) pool = person.faces.filter((f) => exclude.every((t) => Math.abs(t - f.t) >= minGap));
 
-  // 1. nota base e candidatos (4x a quantidade, com distancia minima): sobra
+  // 1. nota base e candidatos (2,5x a quantidade, com distancia minima): sobra
   //    folga para descartar quem estiver torto ou com a mao no rosto
   const ranked = pool
     .map((f) => ({ f, s: baseScore(f, othersOf(f, framesByT.get(f.t)), stats) }))
     .sort((a, b) => b.s - a.s);
   const candidates: typeof ranked = [];
   for (const r of ranked) {
-    if (candidates.length >= count * 4) break;
+    if (candidates.length >= Math.ceil(count * 2.5)) break;
     if (candidates.every((c) => Math.abs(c.f.t - r.f.t) >= minGap)) candidates.push(r);
   }
 
-  // 2. refinamento nos frames vizinhos (meio segundo antes e depois, frame sim frame nao)
-  const step = 2 / fps;
-  const k = Math.max(1, Math.floor(0.5 / step));
-  const refined: Pick[] = [];
+  // 2. refinamento: 5 quadros de 0,4 s antes a 0,4 s depois (a cada 0,2 s).
+  //    So abre a janela quando nenhum deles serve. Antes eram ~15 quadros.
+  const step = Math.max(2 / fps, 0.2);
+  const k = 2;
+  // Cada candidato continua passando por todos os quadros e pela mesma nota.
+  // Leitores independentes permitem refinar duas janelas ao mesmo tempo sem
+  // mudar quais fotos sao consideradas ou a ordem usada no desempate.
+  const refined: (Pick | null)[] = new Array(candidates.length).fill(null);
   let done = 0;
   onProgress({ done, total: candidates.length });
-
-  for (const cand of candidates) {
+  const readers: VideoSource[] = [src];
+  if (analyzers.length > 1 && candidates.length > 1) {
+    try { readers.push(await src.clone()); } catch { /* um leitor preserva o fluxo */ }
+  }
+  let nextCandidate = 0;
+  const refine = async (lane: number) => {
+    const reader = readers[lane];
+    const analyzer = analyzers[lane];
+    for (;;) {
+    const index = nextCandidate++;
+    if (index >= candidates.length) return;
+    const cand = candidates[index];
     if (signal.aborted) throw new DOMException("cancelado", "AbortError");
     let bestFrame = framesByT.get(cand.f.t);
     // regiao em volta do rosto: o rosto quase nao se move em meio segundo
@@ -185,43 +235,81 @@ export async function selectBest(
     // a varredura rapida nao mede olhos e boca: todos os frames, inclusive o
     // da propria candidata, passam pelo detector completo aqui
     const options: { face: FaceRecord; frame: FrameResult | undefined }[] = [];
-    for (let j = -k; j <= k; j++) {
-      const t = cand.f.t + j * step;
-      if (t < 0 || t > src.duration - 0.05) continue;
-      const frame = await analyzer.analyze(t, await src.grab(t), { roi });
-      let match: FaceRecord | null = null, sim = 0.4;
-      for (const face of frame.faces) {
-        const s = cosine(person.centroid, face.embedding);
-        if (s >= sim) { sim = s; match = face; }
+    const usablePhoto = ({ face }: (typeof options)[number]) =>
+      face.expressionMeasured === true &&
+      Math.abs(face.yaw) <= 35 &&
+      1 - Math.max(face.expression.eyeBlinkLeft, face.expression.eyeBlinkRight) >= 0.55 &&
+      face.expression.jawOpen <= 0.3;
+    const scanWindow = async (from: number, to: number, skipCenter = false) => {
+      for (let j = from; j <= to; j++) {
+        if (skipCenter && Math.abs(j) <= k) continue;
+        if (signal.aborted) throw new DOMException("cancelado", "AbortError");
+        const t = cand.f.t + j * step;
+        if (t < 0 || t > src.duration - 0.05) continue;
+        const frame = await analyzer.analyze(t, await reader.grab(t), { roi });
+        let match: FaceRecord | null = null, sim = 0.4;
+        for (const face of frame.faces) {
+          const s = cosine(person.centroid, face.embedding);
+          if (s >= sim) { sim = s; match = face; }
+        }
+        if (match) options.push({ face: match, frame });
       }
-      if (match) options.push({ face: match, frame });
+    };
+    await scanWindow(-k, k);
+    // Se o meio segundo nao tem uma foto utilizavel, so entao expanda a
+    // janela. A varredura continua completa; esse custo extra e pontual.
+    if (!options.some(usablePhoto)) await scanWindow(-2 * k, 2 * k, true);
+    // O detector rapido nao mede olhos/boca. Se o recorte nao achou o rosto,
+    // tente o quadro completo; nunca atribua expressao perfeita ao candidato
+    // rapido por seus valores padrao zerados.
+    if (!options.length) {
+      const frame = await analyzer.analyze(cand.f.t, await reader.grab(cand.f.t), { mode: "full" });
+      const match = frame.faces
+        .map((face) => ({ face, sim: cosine(person.centroid, face.embedding) }))
+        .filter((item) => item.sim >= 0.4)
+        .sort((a, b) => b.sim - a.sim)[0];
+      if (match) options.push({ face: match.face, frame });
     }
-    // fica com o vizinho que junta nitidez e boa expressao (olhos abertos,
-    // boca fechada), e nao so o mais nitido
-    if (!options.length) options.push({ face: cand.f, frame: bestFrame });
-    const maxSharp = Math.max(...options.map((o) => o.face.sharpness), 1e-6);
-    const pickScore = (o: (typeof options)[number]) => 0.55 * (o.face.sharpness / maxSharp) + 0.45 * expressionScore(o.face.expression);
-    const chosen = options.reduce((a, b) => (pickScore(b) > pickScore(a) ? b : a));
+    const acceptable = options.filter(usablePhoto);
+    if (!acceptable.length) {
+      done++;
+      onProgress({ done, total: candidates.length });
+      continue;
+    }
+    // Como no motor original: expressao decide apenas entre os tres quadros
+    // mais nitidos da janela. Um quadro borrado nao vence so por sorrir.
+    const sharpRank = (o: (typeof options)[number]) =>
+      o.face.sharpness * (0.5 + 0.5 * frontalScore(o.face.yaw, o.face.pitch));
+    const finalists = acceptable.sort((a, b) => sharpRank(b) - sharpRank(a)).slice(0, 3);
+    const maxSharp = Math.max(...finalists.map((o) => o.face.sharpness), 1e-6);
+    const pickScore = (o: (typeof finalists)[number]) => {
+      const sharp = o.face.sharpness / maxSharp;
+      return o.face.expressionMeasured ? 0.55 * sharp + 0.45 * expressionScore(o.face.expression) : sharp;
+    };
+    const chosen = finalists.reduce((a, b) => (pickScore(b) > pickScore(a) ? b : a));
     const best = chosen.face;
     bestFrame = chosen.frame;
 
     // postura do corpo no frame escolhido
     let posture: Pick["posture"];
     try {
-      posture = await analyzer.pose(await src.grab(best.t), best.box);
+      posture = await analyzer.pose(await reader.grab(best.t), best.box);
     } catch {
       posture = undefined;
     }
 
     // outros rostos: vem da varredura (o refinamento so olha em volta do rosto)
     const b = baseScore(best, othersOf(cand.f, framesByT.get(cand.f.t)), stats);
-    const e = expressionScore(best.expression);
-    const p = posture?.score ?? 0.5;
+    const hasExpression = best.expressionMeasured === true;
+    const e = hasExpression ? expressionScore(best.expression) : 0;
+    const p = posture?.score ?? 0;
     const W = bestFrame?.width ?? src.width, H = bestFrame?.height ?? src.height;
-    let final = 0.4 * b + 0.3 * e + 0.3 * p;
+    let final = hasExpression && posture?.found ? 0.4 * b + 0.3 * e + 0.3 * p
+      : hasExpression ? 0.55 * b + 0.45 * e
+      : posture?.found ? 0.7 * b + 0.3 * p : b;
     // foto que nao serve para arte de igreja: muito torta, curvada ou com a mao no rosto
     if (posture?.found && (posture.score < 0.35 || posture.handOverFace)) final *= 0.6;
-    refined.push({
+    refined[index] = {
       t: best.t,
       face: best,
       baseScore: b,
@@ -232,15 +320,24 @@ export async function selectBest(
       crop: crop45(best.box, W, H),
       frameWidth: W,
       frameHeight: H,
-    });
+    };
     done++;
     onProgress({ done, total: candidates.length });
+    }
+  };
+  try {
+    const settled = await Promise.allSettled(readers.map((_, lane) => refine(lane)));
+    const failed = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (failed) throw failed.reason;
+  } finally {
+    for (const reader of readers) if (reader !== src) reader.dispose();
   }
 
   // 3. melhores na quantidade pedida, mantendo a distancia minima
-  refined.sort((a, b) => b.finalScore - a.finalScore);
+  const rankedRefined = refined.filter((p): p is Pick => p !== null)
+    .sort((a, b) => b.finalScore - a.finalScore);
   const picks: Pick[] = [];
-  for (const r of refined) {
+  for (const r of rankedRefined) {
     if (picks.length >= count) break;
     if (picks.every((p) => Math.abs(p.t - r.t) >= minGap)) picks.push(r);
   }

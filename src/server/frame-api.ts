@@ -7,7 +7,9 @@ const BASE = process.env.FRAME_API_BASE_URL?.replace(/\/$/, "");
 const PUBLIC = (process.env.FRAME_API_PUBLIC_URL || process.env.FRAME_API_BASE_URL)?.replace(/\/$/, "");
 const TOKEN = process.env.FRAME_API_TOKEN;
 /** validade das URLs de midia entregues ao navegador */
-const SIGNED_URL_TTL = 10 * 60;
+// No app local a mesma URL precisa permitir leituras parciais durante videos
+// longos; na instalacao publica preservamos a validade curta original.
+const SIGNED_URL_TTL = process.env.FRAME_LOCAL_APP === "1" ? 8 * 60 * 60 : 10 * 60;
 
 /**
  * A importacao por link so fica ligada fora de producao. O site e publico e
@@ -15,17 +17,24 @@ const SIGNED_URL_TTL = 10 * 60;
  * e de uso (quem pode importar, quantas vezes), senao qualquer um usaria a VM.
  */
 export function importEnabled() {
-  return Boolean(BASE && TOKEN && TOKEN.length >= 24 && process.env.NODE_ENV !== "production");
+  // FRAME_LOCAL_APP=1: app instalado no computador da pessoa, ouvindo so em
+  // 127.0.0.1 (ninguem de fora acessa), entao a importacao pode ficar ligada.
+  const local = process.env.FRAME_LOCAL_APP === "1";
+  return Boolean(BASE && TOKEN && TOKEN.length >= 24 && (process.env.NODE_ENV !== "production" || local));
 }
 
 export interface ApiJob {
   id: string;
   videoId: string;
-  state: "downloading" | "ready" | "exporting" | "complete" | "failed";
+  state: "downloading" | "scanning" | "ready" | "exporting" | "complete" | "failed";
+  kind?: "youtube" | "upload";
+  scanProgress?: { done: number; total: number };
+  scanReady?: boolean;
+  scanSeconds?: number;
   error?: string;
   title?: string;
   duration?: number;
-  preview?: { width: number; height: number };
+  preview?: { width: number; height: number; bytes?: number };
   source?: { width: number; height: number };
   frames?: { index: number; time: number }[];
   expiresAt: string;
@@ -72,7 +81,11 @@ export function forBrowser(job: ApiJob) {
     duration: job.duration,
     preview: job.preview,
     source: job.source,
-    previewUrl: job.preview ? signedUrl(`/jobs/${job.id}/preview`) : undefined,
+    kind: job.kind ?? "youtube",
+    scanProgress: job.scanProgress,
+    scanSeconds: job.scanSeconds,
+    scanUrl: job.scanReady ? signedUrl(`/jobs/${job.id}/scan`) : undefined,
+    previewUrl: job.preview && job.kind !== "upload" ? signedUrl(`/jobs/${job.id}/preview`) : undefined,
     frames:
       job.state === "complete"
         ? (job.frames ?? []).map((f) => ({ time: f.time, url: signedUrl(`/jobs/${job.id}/frames/${f.index}`) }))

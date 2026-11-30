@@ -39,6 +39,8 @@ export interface FaceRecord {
   /** confianca aproximada da deteccao (0 a 1) */
   confidence: number;
   expression: Expression;
+  /** Blendshapes medidos pelo detector detalhado; ausente em varreduras antigas. */
+  expressionMeasured?: boolean;
   /** impressao digital SFace, 128 numeros, normalizada */
   embedding: Float32Array;
 }
@@ -124,11 +126,21 @@ export interface Pick {
 export interface EngineInfo {
   landmarker: "GPU" | "CPU";
   recognizer: string;
+  /** acelerador do reconhecimento (wasm, webgpu, webgl) e threads do WASM */
+  ep?: string;
+  threads?: number;
+}
+
+/** Escolhas de motor ja medidas neste computador (evita medir de novo). */
+export interface EnginePrefs {
+  landmarker: "GPU" | "CPU";
+  ep: string;
+  threads: number;
 }
 
 // Mensagens do worker
 export type WorkerRequest =
-  | { id: number; type: "init" }
+  | { id: number; type: "init"; prefs?: EnginePrefs }
   | { id: number; type: "analyze"; t: number; bitmap: ImageBitmap; mode?: "scan" | "full"; roi?: Box }
   | { id: number; type: "pose"; bitmap: ImageBitmap; face: Box }
   | { id: number; type: "config"; tiling: { frac?: number; maxY?: number; overlap?: number }; delegate?: "GPU" | "CPU"; thresholds?: { det: number; pres: number }; reuseWindow?: number };
